@@ -1,0 +1,235 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'fullName', 'email', 'documentLimit',
+          'storageLimitBytes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'fullName', 'email', 'documentLimit',
+          'storageLimitBytes', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.documentLimit is number && data.documentLimit >= 1 && data.documentLimit <= 500
+        && data.storageLimitBytes is number && data.storageLimitBytes >= 1048576 && data.storageLimitBytes <= 1073741824
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data) {
+      return data.keys().hasAll([
+          'userId', 'fileName', 'storagePath', 'fileType', 'fileSize',
+          'pageCount', 'chunkCount', 'processingStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'fileName', 'storagePath', 'fileType', 'fileSize',
+          'pageCount', 'chunkCount', 'processingStatus', 'errorMessage',
+          'rawTextPreview', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 400
+        && data.fileType is string && data.fileType in ['pdf', 'txt']
+        && data.fileSize is number && data.fileSize >= 1 && data.fileSize <= 15728640
+        && data.pageCount is number && data.pageCount >= 0 && data.pageCount <= 2000
+        && data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000
+        && data.processingStatus is string && data.processingStatus in ['pending', 'processing', 'ready', 'error']
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500))
+        && (!('rawTextPreview' in data) || (data.rawTextPreview is string && data.rawTextPreview.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentChunk(data) {
+      return data.keys().hasAll([
+          'documentId', 'userId', 'chunkIndex', 'pageNumber',
+          'chunkText', 'embedding', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'documentId', 'userId', 'chunkIndex', 'pageNumber',
+          'chunkText', 'embedding', 'createdAt'
+        ])
+        && data.documentId is string && isValidId(data.documentId)
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 10000
+        && data.pageNumber is number && data.pageNumber >= 1 && data.pageNumber <= 5000
+        && data.chunkText is string && data.chunkText.size() >= 1 && data.chunkText.size() <= 4000
+        && data.embedding is list && data.embedding.size() >= 1 && data.embedding.size() <= 1024
+        && data.embedding[0] is number
+        && data.createdAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+          'userId', 'title', 'documentIds', 'messageCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'title', 'documentIds', 'messageCount', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.documentIds is list && data.documentIds.size() <= 50
+        && (data.documentIds.size() == 0 || (data.documentIds[0] is string && isValidId(data.documentIds[0])))
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, conversationId) {
+      return data.keys().hasAll([
+          'conversationId', 'userId', 'role', 'content', 'citations', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'conversationId', 'userId', 'role', 'content', 'citations', 'createdAt'
+        ])
+        && data.conversationId is string && isValidId(data.conversationId) && data.conversationId == conversationId
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.role is string && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 20000
+        && data.citations is list && data.citations.size() <= 10
+        && (data.citations.size() == 0 || data.citations[0] is map)
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profiles (Strict PII Isolation)
+    match /profiles/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['documentLimit', 'storageLimitBytes', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'documentLimit', 'storageLimitBytes', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // 2. Documents
+    match /documents/{documentId} {
+      allow get: if isValidId(documentId) && isVerified() && existing().userId == request.auth.uid;
+      allow list: if isVerified() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(documentId) && isVerified()
+        && isValidDocument(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(documentId) && isVerified()
+        && existing().userId == request.auth.uid
+        && isValidDocument(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'updatedAt'])
+          || (
+            existing().processingStatus in ['pending', 'processing', 'error']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['pageCount', 'chunkCount', 'processingStatus', 'rawTextPreview', 'updatedAt'])
+          )
+          || (
+            existing().processingStatus in ['pending', 'processing', 'error']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['processingStatus', 'errorMessage', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(documentId) && isVerified() && existing().userId == request.auth.uid;
+    }
+
+    // 3. Document Chunks
+    match /documentChunks/{chunkId} {
+      allow get: if isValidId(chunkId) && isVerified() && existing().userId == request.auth.uid;
+      allow list: if isVerified() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(chunkId) && isVerified()
+        && isValidDocumentChunk(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/documents/$(incoming().documentId))
+        && get(/databases/$(database)/documents/documents/$(incoming().documentId)).data.userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isValidId(chunkId) && isVerified() && existing().userId == request.auth.uid;
+    }
+
+    // 4. Conversations & Messages
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isVerified() && existing().userId == request.auth.uid;
+      allow list: if isVerified() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(conversationId) && isVerified()
+        && isValidConversation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(conversationId) && isVerified()
+        && existing().userId == request.auth.uid
+        && isValidConversation(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['documentIds', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['messageCount', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'messageCount', 'updatedAt'])
+        );
+      allow delete: if isValidId(conversationId) && isVerified() && existing().userId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isVerified()
+          && existing().userId == request.auth.uid
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+        allow list: if isVerified()
+          && resource.data.userId == request.auth.uid;
+        allow create: if isValidId(conversationId) && isValidId(messageId) && isVerified()
+          && isValidMessage(incoming(), conversationId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(conversationId) && isValidId(messageId) && isVerified()
+          && existing().userId == request.auth.uid
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+      }
+    }
+  }
+}

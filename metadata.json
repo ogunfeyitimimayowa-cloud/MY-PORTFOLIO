@@ -1,0 +1,6 @@
+{
+  "name": "DocuMind AI",
+  "description": "Your documents. Your answers. One intelligent workspace for uploading documents, semantic retrieval, and citation-grounded AI answers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
