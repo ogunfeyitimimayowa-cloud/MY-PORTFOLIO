@@ -1,8 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
+  FileDiff,
+  FileSearch,
+  FileSpreadsheet,
   FileText,
+  FolderKanban,
   History,
   Home,
   LayoutDashboard,
@@ -10,6 +14,7 @@ import {
   Menu,
   MessageSquare,
   Settings,
+  Table2,
   Upload,
   X,
 } from 'lucide-react';
@@ -18,20 +23,35 @@ import { Button } from '@/src/components/ui/button';
 import { useAuth } from '@/src/contexts/AuthContext';
 import {
   createConversation,
+  fetchBillingStatus,
+  subscribeExtractions,
+  subscribeReports,
   subscribeUserConversations,
   subscribeUserDocuments,
+  subscribeUserWorkspaces,
+  subscribeWorkspaceInvites,
 } from '@/src/services/documindStore';
 import { OverviewView } from '@/src/components/workspace/OverviewView';
 import { DocumentsView } from '@/src/components/workspace/DocumentsView';
+import { SearchView } from '@/src/components/workspace/SearchView';
 import { AssistantView } from '@/src/components/workspace/AssistantView';
+import { CompareView } from '@/src/components/workspace/CompareView';
+import { ExtractionsView } from '@/src/components/workspace/ExtractionsView';
+import { ReportsView } from '@/src/components/workspace/ReportsView';
+import { WorkspacesView } from '@/src/components/workspace/WorkspacesView';
 import { ChatHistoryView } from '@/src/components/workspace/ChatHistoryView';
 import { UsageView } from '@/src/components/workspace/UsageView';
 import { SettingsView } from '@/src/components/workspace/SettingsView';
 import { DocumentViewerModal } from '@/src/components/workspace/DocumentViewerModal';
 import type {
+  BillingStatusResponse,
   Citation,
   Conversation,
   DocuDocument,
+  DocumentExtraction,
+  GeneratedReport,
+  Workspace,
+  WorkspaceInvite,
   WorkspaceTab,
 } from '@/src/types/documind';
 
@@ -39,12 +59,21 @@ interface WorkspaceShellProps {
   onGoHome: () => void;
 }
 
-const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+const NAV_ITEMS: Array<{
+  id: WorkspaceTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'documents', label: 'My Documents', icon: FileText },
+  { id: 'search', label: 'Semantic Search', icon: FileSearch },
   { id: 'assistant', label: 'AI Assistant', icon: MessageSquare },
+  { id: 'compare', label: 'Compare Docs', icon: FileDiff },
+  { id: 'extractions', label: 'Extractions', icon: Table2 },
+  { id: 'reports', label: 'AI Reports', icon: FileSpreadsheet },
+  { id: 'workspaces', label: 'Workspaces', icon: FolderKanban },
   { id: 'history', label: 'Chat History', icon: History },
-  { id: 'usage', label: 'Usage', icon: BarChart3 },
+  { id: 'usage', label: 'Usage & Plans', icon: BarChart3 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -55,12 +84,28 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
 
   const [documents, setDocuments] = useState<DocuDocument[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [invites, setInvites] = useState<WorkspaceInvite[]>([]);
+  const [extractions, setExtractions] = useState<DocumentExtraction[]>([]);
+  const [reports, setReports] = useState<GeneratedReport[]>([]);
+  const [billingStatus, setBillingStatus] = useState<BillingStatusResponse | null>(null);
+
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
 
   const [viewerDoc, setViewerDoc] = useState<DocuDocument | null>(null);
   const [viewerHighlightPage, setViewerHighlightPage] = useState<number | null>(null);
   const [viewerHighlightQuote, setViewerHighlightQuote] = useState<string | null>(null);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
+
+  const refreshBilling = useCallback(async () => {
+    if (!user) return;
+    try {
+      const status = await fetchBillingStatus(user);
+      setBillingStatus(status);
+    } catch {
+      // Keep previous status if transient network failure occurs
+    }
+  }, [user]);
 
   useEffect(() => {
     fetch('/api/health')
@@ -75,13 +120,34 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
 
   useEffect(() => {
     if (!user) return;
+    void refreshBilling();
+
     const unsubDocs = subscribeUserDocuments(user.uid, setDocuments);
     const unsubConvs = subscribeUserConversations(user.uid, setConversations);
+    const unsubWorkspaces = subscribeUserWorkspaces(user.uid, setWorkspaces);
+    const unsubInvites = subscribeWorkspaceInvites(
+      user.uid,
+      user.email ?? '',
+      setInvites
+    );
+    const unsubExtractions = subscribeExtractions(user.uid, setExtractions);
+    const unsubReports = subscribeReports(user.uid, setReports);
+
     return () => {
       unsubDocs();
       unsubConvs();
+      unsubWorkspaces();
+      unsubInvites();
+      unsubExtractions();
+      unsubReports();
     };
-  }, [user?.uid]);
+  }, [user?.uid, user?.email, refreshBilling]);
+
+  useEffect(() => {
+    if (activeTab === 'usage' || activeTab === 'overview') {
+      void refreshBilling();
+    }
+  }, [activeTab, refreshBilling]);
 
   const handleOpenDocument = (doc: DocuDocument) => {
     setViewerHighlightPage(null);
@@ -92,7 +158,7 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
   const handleInspectCitation = (citation: Citation) => {
     const matchedDoc = documents.find((d) => d.id === citation.documentId) ?? null;
     if (!matchedDoc) {
-      toast.error('The referenced document is no longer in your library.');
+      toast.error('The referenced document is no longer accessible.');
       return;
     }
     setViewerHighlightPage(citation.pageNumber);
@@ -100,20 +166,30 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
     setViewerDoc(matchedDoc);
   };
 
-  const handleStartNewChat = async (scopedDocId?: string, title?: string) => {
+  const handleStartNewChat = async (scopedDocs?: DocuDocument[], customTitle?: string) => {
     if (!user) return;
     try {
-      const id = await createConversation(
-        user.uid,
-        title || 'New Conversation',
-        scopedDocId ? [scopedDocId] : []
-      );
+      const docIds = scopedDocs ? scopedDocs.map((d) => d.id) : [];
+      const derivedTitle =
+        customTitle ||
+        (scopedDocs && scopedDocs.length === 1
+          ? `Questions about ${scopedDocs[0].fileName}`
+          : scopedDocs && scopedDocs.length > 1
+          ? `Multi-Doc Chat (${scopedDocs.length} files)`
+          : 'New Conversation');
+
+      const id = await createConversation(user.uid, derivedTitle, docIds);
       setActiveConversationId(id);
       setActiveTab('assistant');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to start conversation.');
     }
   };
+
+  const userEmailLower = (user?.email ?? '').trim().toLowerCase();
+  const pendingInviteCount = invites.filter(
+    (inv) => inv.status === 'pending' && inv.invitedEmail === userEmailLower
+  ).length;
 
   const currentTabLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Overview';
 
@@ -137,8 +213,8 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
             : 'fixed inset-y-0 left-0 -translate-x-full lg:translate-x-0 lg:static'
         }`}
       >
-        <div>
-          <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between">
+        <div className="flex flex-col min-h-0 flex-1">
+          <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between shrink-0">
             <button
               type="button"
               onClick={onGoHome}
@@ -156,7 +232,7 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
             </button>
           </div>
 
-          <nav aria-label="Workspace navigation" className="p-3 space-y-1">
+          <nav aria-label="Workspace navigation" className="p-3 space-y-1 overflow-y-auto flex-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
@@ -168,21 +244,36 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
                     setActiveTab(item.id);
                     setMobileNavOpen(false);
                   }}
-                  className={`w-full flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                  className={`w-full flex items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
                     isActive
                       ? 'bg-[#0F172A] text-white'
                       : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                   }`}
                 >
-                  <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-blue-400' : 'text-slate-400'}`} />
-                  <span className="whitespace-nowrap">{item.label}</span>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        isActive ? 'text-blue-400' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="whitespace-nowrap truncate">{item.label}</span>
+                  </span>
+                  {item.id === 'workspaces' && pendingInviteCount > 0 && (
+                    <span
+                      className={`font-mono text-xs font-semibold tabular-nums ${
+                        isActive ? 'text-blue-300' : 'text-blue-600'
+                      }`}
+                    >
+                      {pendingInviteCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </nav>
         </div>
 
-        <div className="p-3 border-t border-slate-200 space-y-1">
+        <div className="p-3 border-t border-slate-200 space-y-1 shrink-0">
           <button
             type="button"
             onClick={onGoHome}
@@ -223,7 +314,16 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <span className="hidden md:inline text-xs text-slate-500 truncate max-w-[200px]">
+            {billingStatus && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('usage')}
+                className="hidden sm:inline-flex items-center text-xs font-medium text-slate-600 hover:text-blue-600 cursor-pointer tabular-nums"
+              >
+                {billingStatus.plan.name} Plan
+              </button>
+            )}
+            <span className="hidden md:inline text-xs text-slate-500 truncate max-w-[180px]">
               {profile?.fullName || user.email}
             </span>
             {activeTab !== 'documents' && (
@@ -246,7 +346,8 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
             <div>
               <span className="font-semibold">AI service configuration required:</span>{' '}
               <code>GEMINI_API_KEY</code> is not set on the server. Add your API key in{' '}
-              <strong>Settings &gt; Secrets</strong> to enable document embedding and AI Q&amp;A.
+              <strong>Settings &gt; Secrets</strong> to enable document embedding, OCR, and AI
+              analysis.
             </div>
           </div>
         )}
@@ -258,6 +359,8 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
               profile={profile}
               documents={documents}
               conversations={conversations}
+              workspaces={workspaces}
+              billingStatus={billingStatus}
               onNavigate={setActiveTab}
               onTriggerUpload={() => setActiveTab('documents')}
               onViewDocument={handleOpenDocument}
@@ -272,21 +375,66 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
           {activeTab === 'documents' && (
             <DocumentsView
               documents={documents}
+              workspaces={workspaces}
+              activePlan={billingStatus?.plan}
               onViewDocument={handleOpenDocument}
-              onAskAboutDocument={(doc) =>
-                void handleStartNewChat(doc.id, `Questions about ${doc.fileName}`)
-              }
+              onAskAboutDocuments={(docs) => void handleStartNewChat(docs)}
+            />
+          )}
+
+          {activeTab === 'search' && (
+            <SearchView
+              documents={documents}
+              workspaces={workspaces}
+              onInspectHit={handleInspectCitation}
+              onNavigateToDocuments={() => setActiveTab('documents')}
             />
           )}
 
           {activeTab === 'assistant' && (
             <AssistantView
               documents={documents}
+              workspaces={workspaces}
               conversations={conversations}
               activeConversationId={activeConversationId}
               onSelectConversation={setActiveConversationId}
               onInspectCitation={handleInspectCitation}
               onNavigateToDocuments={() => setActiveTab('documents')}
+            />
+          )}
+
+          {activeTab === 'compare' && (
+            <CompareView
+              documents={documents}
+              onInspectReference={handleInspectCitation}
+              onNavigateToDocuments={() => setActiveTab('documents')}
+            />
+          )}
+
+          {activeTab === 'extractions' && (
+            <ExtractionsView
+              documents={documents}
+              extractions={extractions}
+              onNavigateToDocuments={() => setActiveTab('documents')}
+            />
+          )}
+
+          {activeTab === 'reports' && (
+            <ReportsView
+              documents={documents}
+              reports={reports}
+              onInspectCitation={handleInspectCitation}
+              onNavigateToDocuments={() => setActiveTab('documents')}
+            />
+          )}
+
+          {activeTab === 'workspaces' && (
+            <WorkspacesView
+              workspaces={workspaces}
+              invites={invites}
+              documents={documents}
+              activePlan={billingStatus?.plan}
+              onViewDocument={handleOpenDocument}
             />
           )}
 
@@ -306,6 +454,8 @@ export function WorkspaceShell({ onGoHome }: WorkspaceShellProps) {
               profile={profile}
               documents={documents}
               conversations={conversations}
+              billingStatus={billingStatus}
+              onRefreshBilling={refreshBilling}
               onNavigate={setActiveTab}
             />
           )}

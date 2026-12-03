@@ -8,13 +8,34 @@ import { getAuth } from 'firebase-admin/auth';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import {
   chunkPages,
+  compareDocumentsWithGemini,
   extractPdfPages,
+  extractStructuredDataWithGemini,
   extractTxtPages,
   generateChunkEmbeddings,
   generateGroundedAnswer,
   generateQueryEmbedding,
+  generateReportWithGemini,
+  ocrImageWithGemini,
+  ocrPdfWithGemini,
   type RetrievedChunkInput,
 } from './server/rag.ts';
+import {
+  applyVerifiedWebhookUpgrade,
+  assertAiQuota,
+  assertUploadQuota,
+  downgradeToFree,
+  getEffectivePlan,
+  getRollingDailyAnalytics,
+  getStripeConfigurationStatus,
+  getTodayAiCount,
+  getUserRecord,
+  markCheckoutPending,
+  PLAN_CATALOG,
+  recordUsageEvent,
+  verifyStripeSignatureHeader,
+  type PlanId,
+} from './server/plans.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,12 +47,13 @@ const adminAuth = getAuth(adminApp);
 
 interface AuthenticatedRequest extends Request {
   uid?: string;
+  userEmail?: string;
 }
 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10 MB per document
+    fileSize: 10 * 1024 * 1024, // 10 MB per file
     files: 1,
   },
 });
@@ -57,11 +79,12 @@ async function requireVerifiedAuth(
     const decoded = await adminAuth.verifyIdToken(token);
     if (!decoded.email_verified) {
       res.status(403).json({
-        error: 'Email verification is required before uploading or querying documents.',
+        error: 'Email verification is required before accessing document features.',
       });
       return;
     }
     req.uid = decoded.uid;
+    req.userEmail = decoded.email;
     next();
   } catch (error) {
     console.error('Firebase token verification failed:', error);
@@ -72,10 +95,11 @@ async function requireVerifiedAuth(
 function handleApiError(res: Response, error: unknown, fallbackMessage: string): void {
   const err = error as Error & { code?: string; status?: number };
   if (err?.code === 'MISSING_API_KEY') {
-    res.status(503).json({
-      error: err.message,
-      code: 'MISSING_API_KEY',
-    });
+    res.status(503).json({ error: err.message, code: 'MISSING_API_KEY' });
+    return;
+  }
+  if (typeof err?.status === 'number' && err.status >= 400 && err.status < 500) {
+    res.status(err.status).json({ error: err.message });
     return;
   }
   const message = err instanceof Error ? err.message : fallbackMessage;
@@ -99,15 +123,182 @@ function handleApiError(res: Response, error: unknown, fallbackMessage: string):
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+
+  // Stripe Webhook MUST receive raw body BEFORE express.json()
+  app.post(
+    '/api/billing/webhook',
+    express.raw({ type: 'application/json' }),
+    (req: Request, res: Response) => {
+      const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() ?? '';
+      const signature = req.headers['stripe-signature'];
+      const sigStr = Array.isArray(signature) ? signature[0] : signature;
+
+      if (!webhookSecret) {
+        res.status(503).json({
+          error: 'STRIPE_WEBHOOK_SECRET is not configured on the server.',
+        });
+        return;
+      }
+
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+      if (!verifyStripeSignatureHeader(rawBody, sigStr, webhookSecret)) {
+        res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+        return;
+      }
+
+      try {
+        const event = JSON.parse(rawBody.toString('utf8')) as {
+          id?: string;
+          type?: string;
+          data?: {
+            object?: {
+              customer?: string;
+              metadata?: { uid?: string; planId?: string };
+            };
+          };
+        };
+
+        if (
+          (event.type === 'checkout.session.completed' ||
+            event.type === 'invoice.payment_succeeded') &&
+          event.data?.object?.metadata?.uid
+        ) {
+          const targetPlan = event.data.object.metadata.planId;
+          if (targetPlan === 'pro' || targetPlan === 'business') {
+            applyVerifiedWebhookUpgrade({
+              eventId: event.id || `evt_${Date.now()}`,
+              uid: event.data.object.metadata.uid,
+              planId: targetPlan,
+              customerId: event.data.object.customer ?? null,
+            });
+          }
+        }
+        res.json({ received: true });
+      } catch (err) {
+        console.error('Webhook payload parse failed:', err);
+        res.status(400).json({ error: 'Malformed webhook payload.' });
+      }
+    }
+  );
+
+  app.use(express.json({ limit: '4mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const stripeStatus = getStripeConfigurationStatus();
     res.json({
       ok: true,
       aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      stripeConfigured: stripeStatus.configured,
     });
   });
 
+  // Billing & Analytics Status
+  app.get('/api/billing/status', requireVerifiedAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.uid!;
+    const record = getUserRecord(uid);
+    const activePlan = getEffectivePlan(uid);
+    const stripeStatus = getStripeConfigurationStatus();
+
+    res.json({
+      plan: activePlan,
+      subscriptionStatus: record.status,
+      pendingPlanId: record.pendingPlanId,
+      verifiedAt: record.verifiedAt,
+      usedAiToday: getTodayAiCount(uid),
+      totals: record.totals,
+      dailyAnalytics: getRollingDailyAnalytics(uid, 14),
+      plans: Object.values(PLAN_CATALOG),
+      stripeConfigured: stripeStatus.configured,
+      missingStripeEnv: stripeStatus.missingEnv,
+    });
+  });
+
+  app.post('/api/billing/checkout', requireVerifiedAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.uid!;
+      const { planId } = req.body as { planId?: unknown };
+      if (planId !== 'pro' && planId !== 'business') {
+        res.status(400).json({ error: 'Select a valid paid plan (pro or business).' });
+        return;
+      }
+
+      const stripeStatus = getStripeConfigurationStatus();
+      if (!stripeStatus.configured) {
+        res.status(503).json({
+          configured: false,
+          missingEnv: stripeStatus.missingEnv,
+          error:
+            'Payment checkout is not yet active because Stripe secrets are not configured on the server. Add STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRO_PRICE_ID, and STRIPE_BUSINESS_PRICE_ID in Settings > Secrets. Plan status remains Free until a verified payment webhook confirms payment.',
+        });
+        return;
+      }
+
+      const stripeSecret = process.env.STRIPE_SECRET_KEY!.trim();
+      const priceId =
+        planId === 'pro'
+          ? process.env.STRIPE_PRO_PRICE_ID!.trim()
+          : process.env.STRIPE_BUSINESS_PRICE_ID!.trim();
+
+      const appUrl =
+        process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
+
+      const params = new URLSearchParams({
+        mode: 'subscription',
+        'line_items[0][price]': priceId,
+        'line_items[0][quantity]': '1',
+        success_url: `${appUrl}/#workspace`,
+        cancel_url: `${appUrl}/#workspace`,
+        'metadata[uid]': uid,
+        'metadata[planId]': planId,
+      });
+      if (req.userEmail) {
+        params.set('customer_email', req.userEmail);
+      }
+
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${stripeSecret}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
+
+      const session = (await stripeRes.json()) as {
+        id?: string;
+        url?: string;
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !session.id || !session.url) {
+        res.status(502).json({
+          error: session.error?.message || 'Failed to create Stripe checkout session.',
+        });
+        return;
+      }
+
+      markCheckoutPending(uid, planId as PlanId, session.id);
+      res.json({
+        checkoutUrl: session.url,
+        sessionId: session.id,
+        status: 'pending_webhook',
+        message:
+          'Checkout session created. Your subscription will upgrade automatically once the verified Stripe webhook confirms payment.',
+      });
+    } catch (error) {
+      handleApiError(res, error, 'Failed to initiate billing checkout.');
+    }
+  });
+
+  app.post('/api/billing/downgrade', requireVerifiedAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.uid!;
+    const updated = downgradeToFree(uid);
+    res.json({
+      plan: PLAN_CATALOG[updated.planId],
+      subscriptionStatus: updated.status,
+    });
+  });
+
+  // Document Ingestion + Automatic/Manual OCR
   app.post(
     '/api/documents/process',
     requireVerifiedAuth,
@@ -130,23 +321,43 @@ async function startServer(): Promise<void> {
     },
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const uid = req.uid!;
         const file = req.file;
         if (!file) {
           res.status(400).json({ error: 'No file provided.' });
           return;
         }
 
+        const currentDocCount = Number(req.body?.currentDocCount ?? 0);
+        const currentBytesUsed = Number(req.body?.currentBytesUsed ?? 0);
+        const forceOcr = req.body?.forceOcr === 'true';
+
+        assertUploadQuota(
+          uid,
+          Number.isFinite(currentDocCount) ? currentDocCount : 0,
+          Number.isFinite(currentBytesUsed) ? currentBytesUsed : 0,
+          file.size
+        );
+
         const originalName = file.originalname.trim();
         const lowerName = originalName.toLowerCase();
+
         const isPdf = lowerName.endsWith('.pdf') || file.mimetype === 'application/pdf';
         const isTxt =
           lowerName.endsWith('.txt') ||
           file.mimetype === 'text/plain' ||
           file.mimetype === 'text/markdown';
+        const isPng = lowerName.endsWith('.png') || file.mimetype === 'image/png';
+        const isJpg =
+          lowerName.endsWith('.jpg') ||
+          lowerName.endsWith('.jpeg') ||
+          file.mimetype === 'image/jpeg';
+        const isWebp = lowerName.endsWith('.webp') || file.mimetype === 'image/webp';
 
-        if (!isPdf && !isTxt) {
+        if (!isPdf && !isTxt && !isPng && !isJpg && !isWebp) {
           res.status(400).json({
-            error: 'Unsupported file format. Only PDF (.pdf) and Plain Text (.txt) documents are supported.',
+            error:
+              'Unsupported format. Supported formats: PDF (.pdf), Plain Text (.txt), and scanned document images (.png, .jpg, .jpeg, .webp).',
           });
           return;
         }
@@ -156,15 +367,45 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const pages = isPdf
-          ? await extractPdfPages(file.buffer)
-          : extractTxtPages(file.buffer);
+        const plan = getEffectivePlan(uid);
+        let pages: Array<{ pageNumber: number; text: string }> = [];
+        let ocrApplied = false;
+        let detectedFileType: 'pdf' | 'txt' | 'png' | 'jpg' | 'jpeg' | 'webp' = 'txt';
+
+        if (isTxt) {
+          detectedFileType = 'txt';
+          pages = extractTxtPages(file.buffer);
+        } else if (isPng || isJpg || isWebp) {
+          detectedFileType = isPng ? 'png' : isWebp ? 'webp' : lowerName.endsWith('.jpeg') ? 'jpeg' : 'jpg';
+          const mimeType = isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg';
+          ocrApplied = true;
+          pages = await ocrImageWithGemini(file.buffer, mimeType);
+        } else {
+          detectedFileType = 'pdf';
+          const extracted = await extractPdfPages(file.buffer);
+          const embeddedChars = extracted.pages.reduce((acc, p) => acc + p.text.length, 0);
+
+          if (!forceOcr && embeddedChars >= 25) {
+            pages = extracted.pages;
+          } else {
+            // Scanned or image-based PDF -> run Gemini Vision OCR
+            if (extracted.totalPdfPages > plan.ocrMaxPages) {
+              res.status(400).json({
+                error: `This scanned PDF has ${extracted.totalPdfPages} pages, which exceeds your ${plan.name} plan OCR limit of ${plan.ocrMaxPages} pages per document.`,
+              });
+              return;
+            }
+            ocrApplied = true;
+            pages = await ocrPdfWithGemini(file.buffer, plan.ocrMaxPages);
+          }
+        }
 
         const totalChars = pages.reduce((acc, p) => acc + p.text.length, 0);
         if (pages.length === 0 || totalChars < 10) {
           res.status(400).json({
-            error:
-              'No readable text could be extracted from this document. Empty documents or scanned image-only PDFs are not supported.',
+            error: ocrApplied
+              ? 'OCR processing could not detect readable text in this scan or image. Ensure the scan is legible and contains text.'
+              : 'No readable text could be extracted from this document.',
           });
           return;
         }
@@ -182,10 +423,17 @@ async function startServer(): Promise<void> {
           .join('\n\n')
           .slice(0, 750);
 
+        recordUsageEvent(uid, 'uploads');
+        if (ocrApplied) {
+          recordUsageEvent(uid, 'ocrRuns');
+        }
+
         res.json({
-          fileType: isPdf ? 'pdf' : 'txt',
+          fileType: detectedFileType,
           pageCount: pages.length,
           chunkCount: embeddedChunks.length,
+          ocrApplied,
+          processingMethod: ocrApplied ? 'ocr' : 'text',
           rawTextPreview,
           chunks: embeddedChunks,
         });
@@ -204,6 +452,7 @@ async function startServer(): Promise<void> {
     }
   );
 
+  // Query Embedding
   app.post('/api/embeddings/query', requireVerifiedAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { query } = req.body as { query?: unknown };
@@ -218,8 +467,12 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Grounded Multi-Document Chat Answer
   app.post('/api/chat/answer', requireVerifiedAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
+      const uid = req.uid!;
+      assertAiQuota(uid);
+
       const { question, history, retrievedChunks } = req.body as {
         question?: unknown;
         history?: unknown;
@@ -257,13 +510,126 @@ async function startServer(): Promise<void> {
                 typeof (item as { chunkText?: unknown }).chunkText === 'string' &&
                 typeof (item as { score?: unknown }).score === 'number'
             )
-            .slice(0, 8)
+            .slice(0, 12)
         : [];
 
       const result = await generateGroundedAnswer(question.trim(), safeHistory, safeChunks);
+      recordUsageEvent(uid, 'aiQueries');
       res.json(result);
     } catch (error) {
       handleApiError(res, error, 'Failed to generate AI response.');
+    }
+  });
+
+  // Document Comparison
+  app.post('/api/documents/compare', requireVerifiedAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.uid!;
+      assertAiQuota(uid);
+
+      const { docAName, docAChunks, docBName, docBChunks } = req.body as {
+        docAName?: string;
+        docAChunks?: Array<{ pageNumber: number; chunkText: string }>;
+        docBName?: string;
+        docBChunks?: Array<{ pageNumber: number; chunkText: string }>;
+      };
+
+      if (
+        !docAName ||
+        !docBName ||
+        !Array.isArray(docAChunks) ||
+        !Array.isArray(docBChunks) ||
+        docAChunks.length === 0 ||
+        docBChunks.length === 0
+      ) {
+        res.status(400).json({
+          error: 'Both documents must be indexed and contain readable text to run a comparison.',
+        });
+        return;
+      }
+
+      const result = await compareDocumentsWithGemini({
+        docAName: String(docAName).slice(0, 200),
+        docAChunks: docAChunks.slice(0, 50),
+        docBName: String(docBName).slice(0, 200),
+        docBChunks: docBChunks.slice(0, 50),
+      });
+
+      recordUsageEvent(uid, 'comparisons');
+      res.json(result);
+    } catch (error) {
+      handleApiError(res, error, 'Failed to compare documents.');
+    }
+  });
+
+  // Advanced Structured Extraction
+  app.post('/api/documents/extract', requireVerifiedAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.uid!;
+      assertAiQuota(uid);
+
+      const { documentName, chunks } = req.body as {
+        documentName?: string;
+        chunks?: Array<{ pageNumber: number; chunkText: string }>;
+      };
+
+      if (!documentName || !Array.isArray(chunks) || chunks.length === 0) {
+        res.status(400).json({ error: 'Selected document has no indexed chunks for extraction.' });
+        return;
+      }
+
+      const result = await extractStructuredDataWithGemini({
+        documentName: String(documentName).slice(0, 200),
+        chunks: chunks.slice(0, 60),
+      });
+
+      recordUsageEvent(uid, 'extractions');
+      res.json(result);
+    } catch (error) {
+      handleApiError(res, error, 'Failed to extract structured data.');
+    }
+  });
+
+  // AI Report Generation
+  app.post('/api/reports/generate', requireVerifiedAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.uid!;
+      assertAiQuota(uid);
+
+      const { template, focusTopic, chunks } = req.body as {
+        template?: 'executive_summary' | 'key_findings' | 'action_items' | 'audit_brief';
+        focusTopic?: string;
+        chunks?: Array<{
+          chunkId: string;
+          documentId: string;
+          fileName: string;
+          pageNumber: number;
+          chunkText: string;
+        }>;
+      };
+
+      if (!Array.isArray(chunks) || chunks.length === 0) {
+        res.status(400).json({
+          error: 'At least one indexed document with content is required to generate a report.',
+        });
+        return;
+      }
+
+      const validTemplates = ['executive_summary', 'key_findings', 'action_items', 'audit_brief'] as const;
+      const safeTemplate = validTemplates.includes(template as (typeof validTemplates)[number])
+        ? (template as (typeof validTemplates)[number])
+        : 'executive_summary';
+
+      const report = await generateReportWithGemini({
+        template: safeTemplate,
+        focusTopic: typeof focusTopic === 'string' ? focusTopic.trim().slice(0, 300) : undefined,
+        chunks: chunks.slice(0, 65),
+      });
+
+      recordUsageEvent(uid, 'reports');
+      res.json(report);
+    } catch (error) {
+      handleApiError(res, error, 'Failed to generate AI report.');
     }
   });
 

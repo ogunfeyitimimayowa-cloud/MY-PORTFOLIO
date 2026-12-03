@@ -46,9 +46,133 @@
         "updatedAt"
       ]
     },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Knowledge-base workspace with category organization and team member roles.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["General", "Finance", "HR", "Legal", "Research", "Projects"]
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "memberRoles": {
+          "type": "object"
+        },
+        "memberEmails": {
+          "type": "object"
+        },
+        "lastInviteId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "name",
+        "category",
+        "description",
+        "ownerId",
+        "memberIds",
+        "memberRoles",
+        "memberEmails",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceInvite": {
+      "title": "WorkspaceInvite",
+      "description": "Team workspace invitation with explicit role and email targeting.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["General", "Finance", "HR", "Legal", "Research", "Projects"]
+        },
+        "invitedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "invitedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "invitedEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["editor", "viewer"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined", "revoked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "workspaceName",
+        "category",
+        "invitedByUid",
+        "invitedByName",
+        "invitedEmail",
+        "role",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "Document": {
       "title": "Document",
-      "description": "Uploaded user document metadata and processing status.",
+      "description": "Uploaded user or workspace document metadata and OCR/text processing status.",
       "type": "object",
       "properties": {
         "userId": {
@@ -56,6 +180,18 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "category": {
+          "type": "string",
+          "enum": ["General", "Finance", "HR", "Legal", "Research", "Projects"]
+        },
+        "authorizedUids": {
+          "type": "array"
         },
         "fileName": {
           "type": "string",
@@ -69,7 +205,7 @@
         },
         "fileType": {
           "type": "string",
-          "enum": ["pdf", "txt"]
+          "enum": ["pdf", "txt", "png", "jpg", "jpeg", "webp"]
         },
         "fileSize": {
           "type": "number"
@@ -83,6 +219,13 @@
         "processingStatus": {
           "type": "string",
           "enum": ["pending", "processing", "ready", "error"]
+        },
+        "ocrApplied": {
+          "type": "boolean"
+        },
+        "processingMethod": {
+          "type": "string",
+          "enum": ["text", "ocr"]
         },
         "errorMessage": {
           "type": "string",
@@ -116,7 +259,7 @@
     },
     "DocumentChunk": {
       "title": "DocumentChunk",
-      "description": "Indexed text chunk with vector embedding and page reference for RAG retrieval.",
+      "description": "Indexed text chunk with vector embedding, authorized UIDs, and page reference.",
       "type": "object",
       "properties": {
         "documentId": {
@@ -130,6 +273,14 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authorizedUids": {
+          "type": "array"
         },
         "chunkIndex": {
           "type": "number"
@@ -157,6 +308,132 @@
         "pageNumber",
         "chunkText",
         "embedding",
+        "createdAt"
+      ]
+    },
+    "DocumentExtraction": {
+      "title": "DocumentExtraction",
+      "description": "Structured entity extraction records editable by authorized users.",
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "documentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authorizedUids": {
+          "type": "array"
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "fields": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "documentId",
+        "documentName",
+        "userId",
+        "workspaceId",
+        "authorizedUids",
+        "summary",
+        "fields",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GeneratedReport": {
+      "title": "GeneratedReport",
+      "description": "AI-generated executive summary and structured brief grounded in user documents.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authorizedUids": {
+          "type": "array"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "template": {
+          "type": "string",
+          "enum": ["executive_summary", "key_findings", "action_items", "audit_brief"]
+        },
+        "documentIds": {
+          "type": "array"
+        },
+        "documentNames": {
+          "type": "array"
+        },
+        "executiveSummary": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "keyFindings": {
+          "type": "array"
+        },
+        "actionItems": {
+          "type": "array"
+        },
+        "risksAndGaps": {
+          "type": "array"
+        },
+        "citations": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "workspaceId",
+        "authorizedUids",
+        "title",
+        "template",
+        "documentIds",
+        "documentNames",
+        "executiveSummary",
+        "keyFindings",
+        "actionItems",
+        "risksAndGaps",
+        "citations",
         "createdAt"
       ]
     },
@@ -249,13 +526,29 @@
       "schema": { "$ref": "#/entities/Profile" },
       "description": "Private user profiles isolated by owner UID."
     },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Knowledge-base workspaces with role-based collaboration."
+    },
+    "/workspaceInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/WorkspaceInvite" },
+      "description": "Workspace invitations targeted by verified email."
+    },
     "/documents/{documentId}": {
       "schema": { "$ref": "#/entities/Document" },
-      "description": "User-owned uploaded document metadata."
+      "description": "User and workspace-owned document metadata."
     },
     "/documentChunks/{chunkId}": {
       "schema": { "$ref": "#/entities/DocumentChunk" },
       "description": "Indexed document text chunks and vector embeddings."
+    },
+    "/extractions/{extractionId}": {
+      "schema": { "$ref": "#/entities/DocumentExtraction" },
+      "description": "Structured entity extractions per document."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/GeneratedReport" },
+      "description": "AI-generated executive summaries and reports."
     },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },

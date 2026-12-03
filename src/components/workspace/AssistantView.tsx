@@ -37,18 +37,19 @@ import type {
   Citation,
   Conversation,
   DocuDocument,
+  Workspace,
 } from '@/src/types/documind';
 
 const SUGGESTED_QUESTIONS = [
-  'Summarize this document.',
-  'What are the main points?',
-  'Find important dates and deadlines.',
-  'Explain this document in simple language.',
-  'What are the key requirements?',
+  'Summarize the key points across the selected documents.',
+  'What obligations, risks, or deadlines appear in these files?',
+  'Compare key terms or figures across the selected documents.',
+  'Extract all named parties, dates, and financial amounts.',
 ];
 
 interface AssistantViewProps {
   documents: DocuDocument[];
+  workspaces: Workspace[];
   conversations: Conversation[];
   activeConversationId: string | null;
   onSelectConversation: (id: string | null) => void;
@@ -58,6 +59,7 @@ interface AssistantViewProps {
 
 export function AssistantView({
   documents,
+  workspaces,
   conversations,
   activeConversationId,
   onSelectConversation,
@@ -66,6 +68,7 @@ export function AssistantView({
 }: AssistantViewProps) {
   const { user } = useAuth();
   const readyDocuments = documents.filter((d) => d.processingStatus === 'ready');
+  const workspaceMap = new Map(workspaces.map((w) => [w.id, w.name]));
 
   const activeConversation =
     conversations.find((c) => c.id === activeConversationId) ?? conversations[0] ?? null;
@@ -177,6 +180,18 @@ export function AssistantView({
     }
   };
 
+  const selectAllDocuments = async () => {
+    if (!activeConversation) return;
+    try {
+      await updateConversationDocuments(
+        activeConversation.id,
+        readyDocuments.map((d) => d.id)
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to select documents.');
+    }
+  };
+
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!renamingConv || !renameTitle.trim()) return;
@@ -204,10 +219,11 @@ export function AssistantView({
   };
 
   const scopedIds = activeConversation?.documentIds ?? [];
+  const validScopedCount = scopedIds.filter((id) => readyDocuments.some((d) => d.id === id)).length;
   const scopeLabel =
-    scopedIds.length === 0
-      ? `All ready documents (${readyDocuments.length})`
-      : `${scopedIds.length} selected document${scopedIds.length === 1 ? '' : 's'}`;
+    validScopedCount === 0
+      ? `Multi-Doc Scope: All ${readyDocuments.length} indexed documents`
+      : `Multi-Doc Scope: ${validScopedCount} of ${readyDocuments.length} documents selected`;
 
   return (
     <div className="h-[calc(100vh-8.5rem)] min-h-[540px] rounded-xl border border-slate-200 bg-white overflow-hidden flex relative">
@@ -219,9 +235,9 @@ export function AssistantView({
         />
       )}
 
-      {/* Conversation & Scope Sidebar */}
+      {/* Conversation & Multi-Document Scope Sidebar */}
       <aside
-        className={`w-72 border-r border-slate-200 bg-slate-50/70 flex flex-col shrink-0 z-40 transition-transform duration-150 ${
+        className={`w-76 border-r border-slate-200 bg-slate-50/70 flex flex-col shrink-0 z-40 transition-transform duration-150 ${
           sidebarOpen
             ? 'fixed inset-y-0 left-0 bg-white shadow-xl lg:static lg:shadow-none'
             : 'hidden lg:flex'
@@ -294,18 +310,29 @@ export function AssistantView({
             )}
           </div>
 
-          {/* Document Scope Filter */}
+          {/* Multi-Document Scope Filter */}
           <div className="pt-4 border-t border-slate-200">
-            <div className="flex items-center justify-between px-2 pb-2">
-              <p className="text-xs font-medium text-slate-500">Document Scope</p>
-              {activeConversation && scopedIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void updateConversationDocuments(activeConversation.id, [])}
-                  className="text-xs text-blue-600 hover:underline cursor-pointer"
-                >
-                  Reset all
-                </button>
+            <div className="flex items-center justify-between px-2 pb-2 gap-2">
+              <p className="text-xs font-medium text-slate-500">Multi-Document Scope</p>
+              {activeConversation && readyDocuments.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void selectAllDocuments()}
+                    className="text-[11px] text-slate-600 hover:text-slate-900 hover:underline cursor-pointer"
+                  >
+                    Select all
+                  </button>
+                  {scopedIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void updateConversationDocuments(activeConversation.id, [])}
+                      className="text-[11px] text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -321,25 +348,39 @@ export function AssistantView({
                 </button>
               </div>
             ) : (
-              <div className="space-y-1.5 px-1">
-                <p className="px-1 text-[11px] text-slate-400">
-                  {scopedIds.length === 0
-                    ? 'Searching all ready files. Check files below to narrow scope:'
-                    : 'Searching only checked files:'}
+              <div className="space-y-1 px-1">
+                <p className="px-1 pb-1 text-[11px] text-slate-400">
+                  {validScopedCount === 0
+                    ? 'Querying all ready documents. Check specific files to focus multi-doc retrieval:'
+                    : `Retrieving balanced passages across ${validScopedCount} selected file${
+                        validScopedCount === 1 ? '' : 's'
+                      }:`}
                 </p>
                 {readyDocuments.map((doc) => {
                   const checked = scopedIds.includes(doc.id);
+                  const wsLabel =
+                    doc.workspaceId && doc.workspaceId !== 'personal'
+                      ? workspaceMap.get(doc.workspaceId) ?? 'Shared'
+                      : 'Personal';
                   return (
                     <label
                       key={doc.id}
-                      className="flex items-center gap-2.5 rounded-md px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-100 cursor-pointer"
+                      className="flex items-start gap-2.5 rounded-md px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-100 cursor-pointer"
                     >
                       <Checkbox
                         checked={checked}
                         disabled={!activeConversation}
                         onCheckedChange={() => void toggleDocumentScope(doc.id)}
+                        className="mt-0.5"
                       />
-                      <span className="truncate">{doc.fileName}</span>
+                      <div className="min-w-0">
+                        <span className="block truncate font-medium text-slate-800">
+                          {doc.fileName}
+                        </span>
+                        <span className="block text-[10px] text-slate-400 truncate">
+                          {wsLabel} · {doc.category ?? 'General'}
+                        </span>
+                      </div>
                     </label>
                   );
                 })}
@@ -364,7 +405,7 @@ export function AssistantView({
             </button>
             <div className="min-w-0">
               <h2 className="font-display text-sm font-semibold text-slate-900 truncate">
-                {activeConversation?.title || 'AI Document Assistant'}
+                {activeConversation?.title || 'AI Multi-Document Assistant'}
               </h2>
               <p className="text-xs text-slate-500 truncate">{scopeLabel}</p>
             </div>
@@ -390,12 +431,12 @@ export function AssistantView({
                   <BookOpen className="h-5 w-5" />
                 </div>
                 <h3 className="mt-4 font-display text-lg font-semibold text-slate-900">
-                  Ask anything about your uploaded documents
+                  Ask across one or multiple documents
                 </h3>
                 <p className="mt-1.5 text-sm text-slate-600">
                   {readyDocuments.length === 0
-                    ? 'Upload a PDF or TXT document in My Documents first, then return here to ask cited questions.'
-                    : 'Responses are grounded strictly in your indexed passages and include page-level source cards.'}
+                    ? 'Upload a PDF, TXT, or scanned image in My Documents first, then return here to ask cited questions.'
+                    : 'Answers are synthesized across your selected document collection with clickable source file and page citations.'}
                 </p>
               </div>
 
@@ -408,7 +449,7 @@ export function AssistantView({
               ) : (
                 <div className="space-y-2.5">
                   <p className="text-xs font-medium text-slate-500 text-center">
-                    Suggested questions
+                    Suggested multi-document prompts
                   </p>
                   <div className="flex flex-wrap justify-center gap-2">
                     {SUGGESTED_QUESTIONS.map((q) => (
@@ -533,7 +574,7 @@ export function AssistantView({
               placeholder={
                 readyDocuments.length === 0
                   ? 'Upload a document first to ask questions...'
-                  : 'Ask a question grounded in your documents...'
+                  : 'Ask a question across your selected documents...'
               }
               disabled={sending}
               className="min-h-[44px] max-h-36 resize-none py-2.5"

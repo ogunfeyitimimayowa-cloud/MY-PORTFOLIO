@@ -33,6 +33,29 @@ service cloud.firestore {
       return isVerified() && request.auth.uid == userId;
     }
 
+    function isValidCategory(cat) {
+      return cat is string && cat in ['General', 'Finance', 'HR', 'Legal', 'Research', 'Projects'];
+    }
+
+    function isAuthorizedDoc(data) {
+      return data.userId == request.auth.uid
+        || ('authorizedUids' in data && data.authorizedUids is list && request.auth.uid in data.authorizedUids);
+    }
+
+    function canWriteWorkspace(workspaceId) {
+      return workspaceId == 'personal'
+        || (
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+          && (
+            get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+            || (
+              request.auth.uid in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberIds
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberRoles[request.auth.uid] in ['owner', 'editor']
+            )
+          )
+        );
+    }
+
     // --- Validation Blueprints ---
 
     function isValidProfile(data, userId) {
@@ -47,8 +70,52 @@ service cloud.firestore {
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
-        && data.documentLimit is number && data.documentLimit >= 1 && data.documentLimit <= 500
-        && data.storageLimitBytes is number && data.storageLimitBytes >= 1048576 && data.storageLimitBytes <= 1073741824
+        && data.documentLimit is number && data.documentLimit >= 1 && data.documentLimit <= 5000
+        && data.storageLimitBytes is number && data.storageLimitBytes >= 1048576 && data.storageLimitBytes <= 10737418240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+          'name', 'category', 'description', 'ownerId',
+          'memberIds', 'memberRoles', 'memberEmails', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'category', 'description', 'ownerId',
+          'memberIds', 'memberRoles', 'memberEmails', 'lastInviteId', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidCategory(data.category)
+        && data.description is string && data.description.size() <= 400
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 20
+        && data.memberIds[0] is string && isValidId(data.memberIds[0])
+        && data.ownerId in data.memberIds
+        && data.memberRoles is map && data.memberRoles.size() <= 20
+        && data.memberEmails is map && data.memberEmails.size() <= 20
+        && (!('lastInviteId' in data) || (data.lastInviteId is string && isValidId(data.lastInviteId)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceInvite(data) {
+      return data.keys().hasAll([
+          'workspaceId', 'workspaceName', 'category', 'invitedByUid',
+          'invitedByName', 'invitedEmail', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'workspaceId', 'workspaceName', 'category', 'invitedByUid',
+          'invitedByName', 'invitedEmail', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.workspaceId is string && isValidId(data.workspaceId)
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
+        && isValidCategory(data.category)
+        && data.invitedByUid is string && isValidId(data.invitedByUid)
+        && data.invitedByName is string && data.invitedByName.size() >= 1 && data.invitedByName.size() <= 120
+        && data.invitedEmail is string && data.invitedEmail.size() >= 3 && data.invitedEmail.size() <= 254
+        && data.role is string && data.role in ['editor', 'viewer']
+        && data.status is string && data.status in ['pending', 'accepted', 'declined', 'revoked']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -59,18 +126,24 @@ service cloud.firestore {
           'pageCount', 'chunkCount', 'processingStatus', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'userId', 'fileName', 'storagePath', 'fileType', 'fileSize',
-          'pageCount', 'chunkCount', 'processingStatus', 'errorMessage',
-          'rawTextPreview', 'createdAt', 'updatedAt'
+          'userId', 'workspaceId', 'category', 'authorizedUids',
+          'fileName', 'storagePath', 'fileType', 'fileSize',
+          'pageCount', 'chunkCount', 'processingStatus', 'ocrApplied',
+          'processingMethod', 'errorMessage', 'rawTextPreview', 'createdAt', 'updatedAt'
         ])
-        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.userId is string && isValidId(data.userId)
+        && (!('workspaceId' in data) || (data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 128))
+        && (!('category' in data) || isValidCategory(data.category))
+        && (!('authorizedUids' in data) || (data.authorizedUids is list && data.authorizedUids.size() >= 1 && data.authorizedUids.size() <= 20 && data.authorizedUids[0] is string))
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
         && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 400
-        && data.fileType is string && data.fileType in ['pdf', 'txt']
+        && data.fileType is string && data.fileType in ['pdf', 'txt', 'png', 'jpg', 'jpeg', 'webp']
         && data.fileSize is number && data.fileSize >= 1 && data.fileSize <= 15728640
         && data.pageCount is number && data.pageCount >= 0 && data.pageCount <= 2000
         && data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000
         && data.processingStatus is string && data.processingStatus in ['pending', 'processing', 'ready', 'error']
+        && (!('ocrApplied' in data) || data.ocrApplied is bool)
+        && (!('processingMethod' in data) || (data.processingMethod is string && data.processingMethod in ['text', 'ocr']))
         && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500))
         && (!('rawTextPreview' in data) || (data.rawTextPreview is string && data.rawTextPreview.size() <= 1000))
         && data.createdAt is timestamp
@@ -83,16 +156,69 @@ service cloud.firestore {
           'chunkText', 'embedding', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'documentId', 'userId', 'chunkIndex', 'pageNumber',
-          'chunkText', 'embedding', 'createdAt'
+          'documentId', 'userId', 'workspaceId', 'authorizedUids',
+          'chunkIndex', 'pageNumber', 'chunkText', 'embedding', 'createdAt'
         ])
         && data.documentId is string && isValidId(data.documentId)
-        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.userId is string && isValidId(data.userId)
+        && (!('workspaceId' in data) || (data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 128))
+        && (!('authorizedUids' in data) || (data.authorizedUids is list && data.authorizedUids.size() >= 1 && data.authorizedUids.size() <= 20 && data.authorizedUids[0] is string))
         && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 10000
         && data.pageNumber is number && data.pageNumber >= 1 && data.pageNumber <= 5000
         && data.chunkText is string && data.chunkText.size() >= 1 && data.chunkText.size() <= 4000
         && data.embedding is list && data.embedding.size() >= 1 && data.embedding.size() <= 1024
         && data.embedding[0] is number
+        && data.createdAt is timestamp;
+    }
+
+    function isValidExtraction(data) {
+      return data.keys().hasAll([
+          'documentId', 'documentName', 'userId', 'workspaceId',
+          'authorizedUids', 'summary', 'fields', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'documentId', 'documentName', 'userId', 'workspaceId',
+          'authorizedUids', 'summary', 'fields', 'createdAt', 'updatedAt'
+        ])
+        && data.documentId is string && isValidId(data.documentId)
+        && data.documentName is string && data.documentName.size() >= 1 && data.documentName.size() <= 200
+        && data.userId is string && isValidId(data.userId)
+        && data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 128
+        && data.authorizedUids is list && data.authorizedUids.size() >= 1 && data.authorizedUids.size() <= 20 && data.authorizedUids[0] is string
+        && data.summary is string && data.summary.size() <= 2000
+        && data.fields is list && data.fields.size() <= 200
+        && (data.fields.size() == 0 || data.fields[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll([
+          'userId', 'workspaceId', 'authorizedUids', 'title', 'template',
+          'documentIds', 'documentNames', 'executiveSummary',
+          'keyFindings', 'actionItems', 'risksAndGaps', 'citations', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'workspaceId', 'authorizedUids', 'title', 'template',
+          'documentIds', 'documentNames', 'executiveSummary',
+          'keyFindings', 'actionItems', 'risksAndGaps', 'citations', 'createdAt'
+        ])
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 128
+        && data.authorizedUids is list && data.authorizedUids.size() >= 1 && data.authorizedUids.size() <= 20 && data.authorizedUids[0] is string
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.template is string && data.template in ['executive_summary', 'key_findings', 'action_items', 'audit_brief']
+        && data.documentIds is list && data.documentIds.size() >= 1 && data.documentIds.size() <= 50 && data.documentIds[0] is string
+        && data.documentNames is list && data.documentNames.size() >= 1 && data.documentNames.size() <= 50 && data.documentNames[0] is string
+        && data.executiveSummary is string && data.executiveSummary.size() <= 10000
+        && data.keyFindings is list && data.keyFindings.size() <= 50
+        && (data.keyFindings.size() == 0 || data.keyFindings[0] is map)
+        && data.actionItems is list && data.actionItems.size() <= 50
+        && (data.actionItems.size() == 0 || data.actionItems[0] is map)
+        && data.risksAndGaps is list && data.risksAndGaps.size() <= 50
+        && (data.risksAndGaps.size() == 0 || data.risksAndGaps[0] is string)
+        && data.citations is list && data.citations.size() <= 30
+        && (data.citations.size() == 0 || data.citations[0] is map)
         && data.createdAt is timestamp;
     }
 
@@ -151,48 +277,198 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isOwner(userId);
     }
 
-    // 2. Documents
+    // 2. Knowledge-Base Workspaces
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && isVerified()
+        && (existing().ownerId == request.auth.uid || request.auth.uid in existing().memberIds);
+      allow list: if isVerified()
+        && (resource.data.ownerId == request.auth.uid || request.auth.uid in resource.data.memberIds);
+      allow create: if isValidId(workspaceId) && isVerified()
+        && isValidWorkspace(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberIds
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(workspaceId) && isVerified()
+        && isValidWorkspace(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'description', 'memberIds', 'memberRoles', 'memberEmails', 'updatedAt'
+            ])
+          )
+          || (
+            'lastInviteId' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberIds', 'memberRoles', 'memberEmails', 'lastInviteId', 'updatedAt'
+            ])
+            && !(request.auth.uid in existing().memberIds)
+            && request.auth.uid in incoming().memberIds
+            && incoming().memberIds.hasAll(existing().memberIds)
+            && incoming().memberIds.size() == existing().memberIds.size() + 1
+            && exists(/databases/$(database)/documents/workspaceInvites/$(incoming().lastInviteId))
+            && get(/databases/$(database)/documents/workspaceInvites/$(incoming().lastInviteId)).data.workspaceId == workspaceId
+            && get(/databases/$(database)/documents/workspaceInvites/$(incoming().lastInviteId)).data.invitedEmail == request.auth.token.email.lower()
+            && get(/databases/$(database)/documents/workspaceInvites/$(incoming().lastInviteId)).data.status == 'pending'
+            && incoming().memberRoles[request.auth.uid] == get(/databases/$(database)/documents/workspaceInvites/$(incoming().lastInviteId)).data.role
+          )
+        );
+      allow delete: if isValidId(workspaceId) && isVerified() && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Workspace Invitations
+    match /workspaceInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && isVerified()
+        && (existing().invitedByUid == request.auth.uid || existing().invitedEmail == request.auth.token.email.lower());
+      allow list: if isVerified()
+        && (resource.data.invitedByUid == request.auth.uid || resource.data.invitedEmail == request.auth.token.email.lower());
+      allow create: if isValidId(inviteId) && isVerified()
+        && isValidWorkspaceInvite(incoming())
+        && incoming().invitedByUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceId))
+        && get(/databases/$(database)/documents/workspaces/$(incoming().workspaceId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(inviteId) && isVerified()
+        && isValidWorkspaceInvite(incoming())
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().invitedByUid == existing().invitedByUid
+        && incoming().invitedEmail == existing().invitedEmail
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && (
+          (existing().invitedByUid == request.auth.uid && incoming().status == 'revoked')
+          || (existing().invitedEmail == request.auth.token.email.lower() && existing().status == 'pending' && incoming().status in ['accepted', 'declined'])
+        );
+      allow delete: if isValidId(inviteId) && isVerified() && existing().invitedByUid == request.auth.uid;
+    }
+
+    // 4. Documents
     match /documents/{documentId} {
-      allow get: if isValidId(documentId) && isVerified() && existing().userId == request.auth.uid;
-      allow list: if isVerified() && resource.data.userId == request.auth.uid;
+      allow get: if isValidId(documentId) && isVerified() && isAuthorizedDoc(existing());
+      allow list: if isVerified() && isAuthorizedDoc(resource.data);
       allow create: if isValidId(documentId) && isVerified()
         && isValidDocument(incoming())
+        && incoming().userId == request.auth.uid
+        && (!('workspaceId' in incoming()) || canWriteWorkspace(incoming().workspaceId))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(documentId) && isVerified()
-        && existing().userId == request.auth.uid
+        && isAuthorizedDoc(existing())
         && isValidDocument(incoming())
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'updatedAt'])
-          || (
-            existing().processingStatus in ['pending', 'processing', 'error']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['pageCount', 'chunkCount', 'processingStatus', 'rawTextPreview', 'updatedAt'])
+          (
+            (!('workspaceId' in existing()) || canWriteWorkspace(existing().workspaceId))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'category', 'workspaceId', 'authorizedUids', 'updatedAt'])
           )
           || (
-            existing().processingStatus in ['pending', 'processing', 'error']
+            existing().userId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'updatedAt'])
+          )
+          || (
+            existing().userId == request.auth.uid
+            && existing().processingStatus in ['pending', 'processing', 'error']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pageCount', 'chunkCount', 'processingStatus', 'rawTextPreview',
+              'ocrApplied', 'processingMethod', 'updatedAt'
+            ])
+          )
+          || (
+            existing().userId == request.auth.uid
+            && existing().processingStatus in ['pending', 'processing', 'error']
             && incoming().diff(existing()).affectedKeys().hasOnly(['processingStatus', 'errorMessage', 'updatedAt'])
           )
+          || (
+            'workspaceId' in existing()
+            && existing().workspaceId != 'personal'
+            && exists(/databases/$(database)/documents/workspaces/$(existing().workspaceId))
+            && get(/databases/$(database)/documents/workspaces/$(existing().workspaceId)).data.ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt'])
+          )
         );
-      allow delete: if isValidId(documentId) && isVerified() && existing().userId == request.auth.uid;
+      allow delete: if isValidId(documentId) && isVerified()
+        && (
+          existing().userId == request.auth.uid
+          || ('workspaceId' in existing() && existing().workspaceId != 'personal' && canWriteWorkspace(existing().workspaceId))
+        );
     }
 
-    // 3. Document Chunks
+    // 5. Document Chunks
     match /documentChunks/{chunkId} {
-      allow get: if isValidId(chunkId) && isVerified() && existing().userId == request.auth.uid;
-      allow list: if isVerified() && resource.data.userId == request.auth.uid;
+      allow get: if isValidId(chunkId) && isVerified() && isAuthorizedDoc(existing());
+      allow list: if isVerified() && isAuthorizedDoc(resource.data);
       allow create: if isValidId(chunkId) && isVerified()
         && isValidDocumentChunk(incoming())
+        && incoming().userId == request.auth.uid
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/documents/$(incoming().documentId))
         && get(/databases/$(database)/documents/documents/$(incoming().documentId)).data.userId == request.auth.uid;
-      allow update: if false;
-      allow delete: if isValidId(chunkId) && isVerified() && existing().userId == request.auth.uid;
+      allow update: if isValidId(chunkId) && isVerified()
+        && isValidDocumentChunk(incoming())
+        && incoming().documentId == existing().documentId
+        && incoming().userId == existing().userId
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().pageNumber == existing().pageNumber
+        && incoming().chunkText == existing().chunkText
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids'])
+        && 'workspaceId' in existing()
+        && existing().workspaceId != 'personal'
+        && exists(/databases/$(database)/documents/workspaces/$(existing().workspaceId))
+        && get(/databases/$(database)/documents/workspaces/$(existing().workspaceId)).data.ownerId == request.auth.uid;
+      allow delete: if isValidId(chunkId) && isVerified()
+        && (
+          existing().userId == request.auth.uid
+          || ('workspaceId' in existing() && existing().workspaceId != 'personal' && canWriteWorkspace(existing().workspaceId))
+        );
     }
 
-    // 4. Conversations & Messages
+    // 6. Structured Extractions
+    match /extractions/{extractionId} {
+      allow get: if isValidId(extractionId) && isVerified() && isAuthorizedDoc(existing());
+      allow list: if isVerified() && isAuthorizedDoc(resource.data);
+      allow create: if isValidId(extractionId) && isVerified()
+        && isValidExtraction(incoming())
+        && incoming().userId == request.auth.uid
+        && canWriteWorkspace(incoming().workspaceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(extractionId) && isVerified()
+        && isAuthorizedDoc(existing())
+        && canWriteWorkspace(existing().workspaceId)
+        && isValidExtraction(incoming())
+        && incoming().documentId == existing().documentId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fields', 'summary', 'updatedAt']);
+      allow delete: if isValidId(extractionId) && isVerified()
+        && (existing().userId == request.auth.uid || canWriteWorkspace(existing().workspaceId));
+    }
+
+    // 7. Generated Reports
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isVerified() && isAuthorizedDoc(existing());
+      allow list: if isVerified() && isAuthorizedDoc(resource.data);
+      allow create: if isValidId(reportId) && isVerified()
+        && isValidReport(incoming())
+        && canWriteWorkspace(incoming().workspaceId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(reportId) && isVerified() && existing().userId == request.auth.uid;
+    }
+
+    // 8. Conversations & Messages
     match /conversations/{conversationId} {
       allow get: if isValidId(conversationId) && isVerified() && existing().userId == request.auth.uid;
       allow list: if isVerified() && resource.data.userId == request.auth.uid;

@@ -4,15 +4,18 @@ import {
   CheckCircle2,
   Eye,
   FileText,
+  FolderKanban,
   Loader2,
   MessageSquare,
   Pencil,
+  ScanText,
   Search,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/src/components/ui/button';
+import { Checkbox } from '@/src/components/ui/checkbox';
 import { Input } from '@/src/components/ui/input';
 import {
   Dialog,
@@ -26,56 +29,104 @@ import { formatBytes, formatDate } from '@/src/lib/utils';
 import {
   deleteDocumentAndChunks,
   MAX_SINGLE_FILE_BYTES,
-  renameDocument,
+  updateDocumentOrganization,
   uploadAndIndexDocument,
 } from '@/src/services/documindStore';
 import { useAuth } from '@/src/contexts/AuthContext';
-import type { DocuDocument } from '@/src/types/documind';
+import {
+  DOCUMENT_CATEGORIES,
+  type DocuDocument,
+  type DocumentCategory,
+  type PlanDefinition,
+  type Workspace,
+} from '@/src/types/documind';
 
 interface DocumentsViewProps {
   documents: DocuDocument[];
+  workspaces: Workspace[];
+  activePlan?: PlanDefinition | null;
   onViewDocument: (doc: DocuDocument) => void;
-  onAskAboutDocument: (doc: DocuDocument) => void;
+  onAskAboutDocuments: (docs: DocuDocument[]) => void;
 }
 
 interface UploadItemState {
   name: string;
-  stage: 'uploading' | 'extracting' | 'indexing' | 'error';
+  stage: 'uploading' | 'extracting' | 'ocr' | 'indexing' | 'error';
   error?: string;
 }
 
 export function DocumentsView({
   documents,
+  workspaces,
+  activePlan,
   onViewDocument,
-  onAskAboutDocument,
+  onAskAboutDocuments,
 }: DocumentsViewProps) {
   const { user, profile } = useAuth();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'processing' | 'error'>('all');
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+
+  const [uploadWorkspaceId, setUploadWorkspaceId] = useState<string>('personal');
+  const [uploadCategory, setUploadCategory] = useState<DocumentCategory>('General');
+  const [forceOcr, setForceOcr] = useState(false);
+
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<UploadItemState[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  const [renamingDoc, setRenamingDoc] = useState<DocuDocument | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [renameSaving, setRenameSaving] = useState(false);
+  const [editingDoc, setEditingDoc] = useState<DocuDocument | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editCategory, setEditCategory] = useState<DocumentCategory>('General');
+  const [editWorkspaceId, setEditWorkspaceId] = useState<string>('personal');
+  const [editSaving, setEditSaving] = useState(false);
 
   const [deletingDoc, setDeletingDoc] = useState<DocuDocument | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
 
-  const totalBytesUsed = documents.reduce((acc, d) => acc + (d.fileSize || 0), 0);
-  const documentLimit = profile?.documentLimit ?? 25;
-  const storageLimitBytes = profile?.storageLimitBytes ?? 25 * 1024 * 1024;
+  const writableWorkspaces = workspaces.filter((ws) => {
+    if (!user) return false;
+    const role = ws.memberRoles?.[user.uid];
+    return ws.ownerId === user.uid || role === 'owner' || role === 'editor';
+  });
+
+  const workspaceMap = new Map(workspaces.map((w) => [w.id, w]));
+
+  const ownDocuments = documents.filter((d) => d.userId === user?.uid);
+  const totalBytesUsed = ownDocuments.reduce((acc, d) => acc + (d.fileSize || 0), 0);
+  const documentLimit = activePlan?.maxDocuments ?? profile?.documentLimit ?? 25;
+  const storageLimitBytes =
+    activePlan?.maxStorageBytes ?? profile?.storageLimitBytes ?? 25 * 1024 * 1024;
+
+  const canModifyDocument = (doc: DocuDocument): boolean => {
+    if (!user) return false;
+    if (doc.userId === user.uid) return true;
+    const ws = doc.workspaceId ? workspaceMap.get(doc.workspaceId) : undefined;
+    if (!ws) return false;
+    const role = ws.memberRoles?.[user.uid];
+    return ws.ownerId === user.uid || role === 'owner' || role === 'editor';
+  };
+
+  const getAuthorizedUidsForWorkspace = (wsId: string): string[] => {
+    if (!user) return [];
+    if (wsId === 'personal') return [user.uid];
+    const ws = workspaceMap.get(wsId);
+    if (!ws) return [user.uid];
+    return Array.from(new Set([user.uid, ws.ownerId, ...ws.memberIds]));
+  };
 
   const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0 || !user) return;
     setUploadError(null);
 
     const files = Array.from(fileList);
-    let runningDocCount = documents.length;
+    let runningDocCount = ownDocuments.length;
     let runningBytes = totalBytesUsed;
+    const authorizedUids = getAuthorizedUidsForWorkspace(uploadWorkspaceId);
 
     for (const file of files) {
       setUploadQueue((prev) => [...prev, { name: file.name, stage: 'uploading' }]);
@@ -87,6 +138,10 @@ export function DocumentsView({
           currentBytesUsed: runningBytes,
           documentLimit,
           storageLimitBytes,
+          workspaceId: uploadWorkspaceId,
+          category: uploadCategory,
+          authorizedUids,
+          forceOcr,
           onStageChange: (stage) => {
             setUploadQueue((prev) =>
               prev.map((item) => (item.name === file.name ? { ...item, stage } : item))
@@ -96,7 +151,7 @@ export function DocumentsView({
         runningDocCount += 1;
         runningBytes += file.size;
         setUploadQueue((prev) => prev.filter((item) => item.name !== file.name));
-        toast.success(`"${file.name}" indexed and ready for questions.`);
+        toast.success(`"${file.name}" indexed and ready.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Upload failed.';
         setUploadQueue((prev) => prev.filter((item) => item.name !== file.name));
@@ -118,21 +173,43 @@ export function DocumentsView({
         : statusFilter === 'processing'
         ? doc.processingStatus === 'processing' || doc.processingStatus === 'pending'
         : doc.processingStatus === statusFilter;
-    return matchesSearch && matchesStatus;
+    const matchesWorkspace =
+      workspaceFilter === 'all' || (doc.workspaceId ?? 'personal') === workspaceFilter;
+    const matchesCategory =
+      categoryFilter === 'all' || (doc.category ?? 'General') === categoryFilter;
+    return matchesSearch && matchesStatus && matchesWorkspace && matchesCategory;
   });
 
-  const handleConfirmRename = async (e: React.FormEvent) => {
+  const readySelectedDocs = documents.filter(
+    (d) => selectedDocIds.includes(d.id) && d.processingStatus === 'ready'
+  );
+
+  const toggleDocSelect = (docId: string) => {
+    setSelectedDocIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId]
+    );
+  };
+
+  const handleConfirmEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renamingDoc || !renameValue.trim()) return;
-    setRenameSaving(true);
+    if (!editingDoc || !editName.trim() || !user) return;
+    setEditSaving(true);
     try {
-      await renameDocument(renamingDoc.id, renameValue);
-      toast.success('Document renamed.');
-      setRenamingDoc(null);
+      const authorizedUids = getAuthorizedUidsForWorkspace(editWorkspaceId);
+      await updateDocumentOrganization({
+        document: editingDoc,
+        uid: user.uid,
+        fileName: editName,
+        category: editCategory,
+        workspaceId: editWorkspaceId,
+        authorizedUids,
+      });
+      toast.success('Document details updated.');
+      setEditingDoc(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to rename document.');
+      toast.error(err instanceof Error ? err.message : 'Failed to update document.');
     } finally {
-      setRenameSaving(false);
+      setEditSaving(false);
     }
   };
 
@@ -141,6 +218,7 @@ export function DocumentsView({
     setDeleteLoading(true);
     try {
       await deleteDocumentAndChunks(deletingDoc.id, user.uid);
+      setSelectedDocIds((prev) => prev.filter((id) => id !== deletingDoc.id));
       toast.success(`Deleted "${deletingDoc.fileName}".`);
       setDeletingDoc(null);
     } catch (err) {
@@ -148,6 +226,11 @@ export function DocumentsView({
     } finally {
       setDeleteLoading(false);
     }
+  };
+
+  const getWorkspaceLabel = (wsId?: string) => {
+    if (!wsId || wsId === 'personal') return 'Personal';
+    return workspaceMap.get(wsId)?.name ?? 'Shared Workspace';
   };
 
   return (
@@ -158,59 +241,127 @@ export function DocumentsView({
             My Documents
           </h1>
           <p className="mt-1 text-sm text-slate-600 tabular-nums">
-            {documents.length} of {documentLimit} documents used · {formatBytes(totalBytesUsed)} of{' '}
-            {formatBytes(storageLimitBytes)}
+            {ownDocuments.length} of {documentLimit} owned documents · {formatBytes(totalBytesUsed)}{' '}
+            of {formatBytes(storageLimitBytes)}
+            {documents.length > ownDocuments.length &&
+              ` · ${documents.length - ownDocuments.length} shared with you`}
           </p>
         </div>
 
-        <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
-          <Upload className="h-4 w-4" />
-          Upload Document
-        </Button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {readySelectedDocs.length > 0 && (
+            <Button
+              variant="outline"
+              onClick={() => onAskAboutDocuments(readySelectedDocs)}
+            >
+              <MessageSquare className="h-4 w-4 text-blue-600" />
+              Chat with Selected ({readySelectedDocs.length})
+            </Button>
+          )}
+          <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+            <Upload className="h-4 w-4" />
+            Upload Document
+          </Button>
+        </div>
       </div>
 
-      {/* Drag & Drop Upload Zone */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDragging(true);
-        }}
-        onDragLeave={() => setIsDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setIsDragging(false);
-          void handleFiles(e.dataTransfer.files);
-        }}
-        className={`rounded-xl border-2 border-dashed p-7 text-center transition-colors ${
-          isDragging
-            ? 'border-blue-500 bg-blue-50/50'
-            : 'border-slate-200 bg-white hover:border-slate-300'
-        }`}
-      >
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".pdf,.txt,application/pdf,text/plain"
-          multiple
-          className="hidden"
-          onChange={(e) => void handleFiles(e.target.files)}
-        />
-        <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
-          <Upload className="h-5 w-5" />
+      {/* Upload Configuration & Drag Zone */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="space-y-1.5">
+            <label htmlFor="upload-workspace" className="text-xs font-medium text-slate-700">
+              Target Workspace
+            </label>
+            <select
+              id="upload-workspace"
+              value={uploadWorkspaceId}
+              onChange={(e) => setUploadWorkspaceId(e.target.value)}
+              className="w-full h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            >
+              <option value="personal">Personal Library (Private)</option>
+              {writableWorkspaces.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.name} ({ws.category})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="upload-category" className="text-xs font-medium text-slate-700">
+              Document Category
+            </label>
+            <select
+              id="upload-category"
+              value={uploadCategory}
+              onChange={(e) => setUploadCategory(e.target.value as DocumentCategory)}
+              className="w-full h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            >
+              {DOCUMENT_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-end pb-1.5">
+            <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer select-none">
+              <Checkbox
+                checked={forceOcr}
+                onCheckedChange={(v) => setForceOcr(Boolean(v))}
+              />
+              <span className="flex items-center gap-1.5">
+                <ScanText className="h-3.5 w-3.5 text-blue-600" />
+                Force OCR on PDFs (for scanned pages)
+              </span>
+            </label>
+          </div>
         </div>
-        <p className="mt-3 text-sm font-medium text-slate-900">
-          Drag and drop PDF or TXT files here, or{' '}
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="text-blue-600 hover:underline cursor-pointer"
-          >
-            browse your device
-          </button>
-        </p>
-        <p className="mt-1 text-xs text-slate-500 tabular-nums">
-          Supported formats: .pdf, .txt · Max {formatBytes(MAX_SINGLE_FILE_BYTES)} per file
-        </p>
+
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            void handleFiles(e.dataTransfer.files);
+          }}
+          className={`rounded-xl border-2 border-dashed p-6 text-center transition-colors ${
+            isDragging
+              ? 'border-blue-500 bg-blue-50/50'
+              : 'border-slate-200 bg-slate-50/40 hover:border-slate-300'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.txt,.png,.jpg,.jpeg,.webp,application/pdf,text/plain,image/png,image/jpeg,image/webp"
+            multiple
+            className="hidden"
+            onChange={(e) => void handleFiles(e.target.files)}
+          />
+          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-700">
+            <Upload className="h-5 w-5" />
+          </div>
+          <p className="mt-3 text-sm font-medium text-slate-900">
+            Drag and drop PDF, TXT, or scanned image files here, or{' '}
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="text-blue-600 hover:underline cursor-pointer"
+            >
+              browse your device
+            </button>
+          </p>
+          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+            Supported: .pdf (with automatic scanned-PDF OCR), .txt, .png, .jpg, .webp · Max{' '}
+            {formatBytes(MAX_SINGLE_FILE_BYTES)} per file
+          </p>
+        </div>
       </div>
 
       {/* Active Upload Progress */}
@@ -225,6 +376,8 @@ export function DocumentsView({
               <span className="text-xs font-medium text-blue-700 shrink-0 ml-3">
                 {item.stage === 'uploading'
                   ? 'Uploading file...'
+                  : item.stage === 'ocr'
+                  ? 'Running Vision OCR & embedding...'
                   : item.stage === 'extracting'
                   ? 'Extracting text & embedding...'
                   : 'Saving vector index...'}
@@ -254,20 +407,51 @@ export function DocumentsView({
         </div>
       )}
 
-      {/* Search and Status Filter */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <Input
-            type="search"
-            placeholder="Search documents by file name..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="pl-9"
-          />
+      {/* Search, Workspace, Category & Status Filters */}
+      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
+          <div className="relative flex-1 max-w-sm">
+            <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <Input
+              type="search"
+              placeholder="Filter by file name..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="pl-9"
+            />
+          </div>
+
+          <select
+            aria-label="Filter by workspace"
+            value={workspaceFilter}
+            onChange={(e) => setWorkspaceFilter(e.target.value)}
+            className="h-10 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+          >
+            <option value="all">All Workspaces</option>
+            <option value="personal">Personal</option>
+            {workspaces.map((ws) => (
+              <option key={ws.id} value={ws.id}>
+                {ws.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by category"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="h-10 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+          >
+            <option value="all">All Categories</option>
+            {DOCUMENT_CATEGORIES.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat}
+              </option>
+            ))}
+          </select>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 self-start sm:self-auto">
+        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 self-start lg:self-auto">
           {(['all', 'ready', 'processing', 'error'] as const).map((status) => (
             <button
               key={status}
@@ -300,8 +484,8 @@ export function DocumentsView({
           </h2>
           <p className="mt-1 text-sm text-slate-500">
             {documents.length === 0
-              ? 'Upload your first PDF or TXT document above to build your searchable knowledge base.'
-              : 'Try adjusting your search term or status filter.'}
+              ? 'Upload a PDF, TXT, or scanned image above to build your searchable knowledge base.'
+              : 'Try adjusting your search term or filters.'}
           </p>
         </div>
       ) : (
@@ -310,211 +494,302 @@ export function DocumentsView({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                  <th className="py-3 px-5">Document Name</th>
-                  <th className="py-3 px-4">Type</th>
-                  <th className="py-3 px-4 text-right">Size</th>
-                  <th className="py-3 px-4 text-right">Pages</th>
+                  <th className="py-3 pl-5 pr-2 w-10">
+                    <span className="sr-only">Select</span>
+                  </th>
+                  <th className="py-3 px-4">Document Name</th>
+                  <th className="py-3 px-4">Workspace / Category</th>
+                  <th className="py-3 px-3">Method</th>
+                  <th className="py-3 px-3 text-right">Size</th>
+                  <th className="py-3 px-3 text-right">Pages</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Uploaded</th>
                   <th className="py-3 px-5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
-                {filteredDocs.map((doc) => (
-                  <tr key={doc.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="py-3.5 px-5 max-w-[260px]">
-                      <button
-                        type="button"
-                        onClick={() => onViewDocument(doc)}
-                        className="font-medium text-slate-900 hover:text-blue-600 truncate block text-left w-full cursor-pointer"
-                        title={doc.fileName}
-                      >
-                        {doc.fileName}
-                      </button>
-                      {doc.processingStatus === 'error' && doc.errorMessage && (
-                        <p className="text-xs text-red-600 truncate mt-0.5" title={doc.errorMessage}>
-                          {doc.errorMessage}
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4 font-mono text-xs text-slate-600">
-                      {doc.fileType.toUpperCase()}
-                    </td>
-                    <td className="py-3.5 px-4 text-right text-slate-600 tabular-nums">
-                      {formatBytes(doc.fileSize)}
-                    </td>
-                    <td className="py-3.5 px-4 text-right text-slate-600 tabular-nums">
-                      {doc.pageCount || '—'}
-                    </td>
-                    <td className="py-3.5 px-4">
-                      {doc.processingStatus === 'ready' ? (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Ready
-                        </span>
-                      ) : doc.processingStatus === 'error' ? (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-600">
-                          <AlertCircle className="h-3.5 w-3.5" />
-                          Error
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Processing
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4 text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                      {formatDate(doc.createdAt)}
-                    </td>
-                    <td className="py-3.5 px-5">
-                      <div className="flex items-center justify-end gap-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          title="View extracted pages"
+                {filteredDocs.map((doc) => {
+                  const editable = canModifyDocument(doc);
+                  const isSelected = selectedDocIds.includes(doc.id);
+                  return (
+                    <tr key={doc.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3.5 pl-5 pr-2">
+                        <Checkbox
+                          aria-label={`Select ${doc.fileName}`}
+                          disabled={doc.processingStatus !== 'ready'}
+                          checked={isSelected}
+                          onCheckedChange={() => toggleDocSelect(doc.id)}
+                        />
+                      </td>
+                      <td className="py-3.5 px-4 max-w-[240px]">
+                        <button
+                          type="button"
                           onClick={() => onViewDocument(doc)}
+                          className="font-medium text-slate-900 hover:text-blue-600 truncate block text-left w-full cursor-pointer"
+                          title={doc.fileName}
                         >
-                          <Eye className="h-3.5 w-3.5" />
-                          View
-                        </Button>
-                        {doc.processingStatus === 'ready' && (
+                          {doc.fileName}
+                        </button>
+                        {doc.processingStatus === 'error' && doc.errorMessage && (
+                          <p className="text-xs text-red-600 truncate mt-0.5" title={doc.errorMessage}>
+                            {doc.errorMessage}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center gap-1.5 text-xs text-slate-700">
+                          <FolderKanban className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                          <span className="truncate max-w-[140px]">
+                            {getWorkspaceLabel(doc.workspaceId)}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-slate-500">
+                          {doc.category ?? 'General'}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-3 font-mono text-xs text-slate-600">
+                        <div>{doc.fileType.toUpperCase()}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {doc.ocrApplied || doc.processingMethod === 'ocr' ? 'OCR' : 'Text'}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-3 text-right text-slate-600 tabular-nums whitespace-nowrap">
+                        {formatBytes(doc.fileSize)}
+                      </td>
+                      <td className="py-3.5 px-3 text-right text-slate-600 tabular-nums">
+                        {doc.pageCount || '—'}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        {doc.processingStatus === 'ready' ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Ready
+                          </span>
+                        ) : doc.processingStatus === 'error' ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-600">
+                            <AlertCircle className="h-3.5 w-3.5" />
+                            Error
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            {doc.ocrApplied ? 'OCR' : 'Processing'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                        {formatDate(doc.createdAt)}
+                      </td>
+                      <td className="py-3.5 px-5">
+                        <div className="flex items-center justify-end gap-1">
                           <Button
                             size="sm"
                             variant="ghost"
-                            title="Ask AI about this document"
-                            onClick={() => onAskAboutDocument(doc)}
+                            title="View extracted pages"
+                            onClick={() => onViewDocument(doc)}
                           >
-                            <MessageSquare className="h-3.5 w-3.5" />
-                            Ask
+                            <Eye className="h-3.5 w-3.5" />
+                            View
                           </Button>
-                        )}
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          aria-label={`Rename ${doc.fileName}`}
-                          onClick={() => {
-                            setRenamingDoc(doc);
-                            setRenameValue(doc.fileName);
-                          }}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          aria-label={`Delete ${doc.fileName}`}
-                          className="text-red-600 hover:text-red-700 hover:bg-red-50"
-                          onClick={() => setDeletingDoc(doc)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          {doc.processingStatus === 'ready' && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title="Ask AI about this document"
+                              onClick={() => onAskAboutDocuments([doc])}
+                            >
+                              <MessageSquare className="h-3.5 w-3.5" />
+                              Ask
+                            </Button>
+                          )}
+                          {editable && (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`Edit ${doc.fileName}`}
+                                onClick={() => {
+                                  setEditingDoc(doc);
+                                  setEditName(doc.fileName);
+                                  setEditCategory(doc.category ?? 'General');
+                                  setEditWorkspaceId(doc.workspaceId ?? 'personal');
+                                }}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`Delete ${doc.fileName}`}
+                                className="text-red-600 hover:text-red-700 hover:bg-red-50"
+                                onClick={() => setDeletingDoc(doc)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
           {/* Mobile Card Layout */}
           <div className="md:hidden divide-y divide-slate-200">
-            {filteredDocs.map((doc) => (
-              <div key={doc.id} className="p-4 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onViewDocument(doc)}
-                      className="text-sm font-semibold text-slate-900 truncate block text-left"
+            {filteredDocs.map((doc) => {
+              const editable = canModifyDocument(doc);
+              const isSelected = selectedDocIds.includes(doc.id);
+              return (
+                <div key={doc.id} className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Checkbox
+                        aria-label={`Select ${doc.fileName}`}
+                        disabled={doc.processingStatus !== 'ready'}
+                        checked={isSelected}
+                        onCheckedChange={() => toggleDocSelect(doc.id)}
+                        className="mt-1"
+                      />
+                      <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => onViewDocument(doc)}
+                          className="text-sm font-semibold text-slate-900 truncate block text-left"
+                        >
+                          {doc.fileName}
+                        </button>
+                        <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                          {getWorkspaceLabel(doc.workspaceId)} · {doc.category ?? 'General'} ·{' '}
+                          {doc.fileType.toUpperCase()}
+                          {doc.ocrApplied ? ' (OCR)' : ''} · {formatBytes(doc.fileSize)}
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`text-xs font-medium shrink-0 ${
+                        doc.processingStatus === 'ready'
+                          ? 'text-emerald-700'
+                          : doc.processingStatus === 'error'
+                          ? 'text-red-600'
+                          : 'text-amber-700'
+                      }`}
                     >
-                      {doc.fileName}
-                    </button>
-                    <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                      {doc.fileType.toUpperCase()} · {formatBytes(doc.fileSize)} ·{' '}
-                      {doc.pageCount || 0} pages · {formatDate(doc.createdAt)}
-                    </p>
-                  </div>
-                  <span
-                    className={`text-xs font-medium shrink-0 ${
-                      doc.processingStatus === 'ready'
-                        ? 'text-emerald-700'
+                      {doc.processingStatus === 'ready'
+                        ? 'Ready'
                         : doc.processingStatus === 'error'
-                        ? 'text-red-600'
-                        : 'text-amber-700'
-                    }`}
-                  >
-                    {doc.processingStatus === 'ready'
-                      ? 'Ready'
-                      : doc.processingStatus === 'error'
-                      ? 'Error'
-                      : 'Processing'}
-                  </span>
-                </div>
+                        ? 'Error'
+                        : 'Processing'}
+                    </span>
+                  </div>
 
-                {doc.processingStatus === 'error' && doc.errorMessage && (
-                  <p className="text-xs text-red-600">{doc.errorMessage}</p>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" variant="outline" onClick={() => onViewDocument(doc)}>
-                    <Eye className="h-3.5 w-3.5" />
-                    View
-                  </Button>
-                  {doc.processingStatus === 'ready' && (
-                    <Button size="sm" variant="outline" onClick={() => onAskAboutDocument(doc)}>
-                      <MessageSquare className="h-3.5 w-3.5" />
-                      Ask AI
-                    </Button>
+                  {doc.processingStatus === 'error' && doc.errorMessage && (
+                    <p className="text-xs text-red-600">{doc.errorMessage}</p>
                   )}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setRenamingDoc(doc);
-                      setRenameValue(doc.fileName);
-                    }}
-                  >
-                    Rename
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="text-red-600"
-                    onClick={() => setDeletingDoc(doc)}
-                  >
-                    Delete
-                  </Button>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button size="sm" variant="outline" onClick={() => onViewDocument(doc)}>
+                      <Eye className="h-3.5 w-3.5" />
+                      View
+                    </Button>
+                    {doc.processingStatus === 'ready' && (
+                      <Button size="sm" variant="outline" onClick={() => onAskAboutDocuments([doc])}>
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        Ask AI
+                      </Button>
+                    )}
+                    {editable && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setEditingDoc(doc);
+                            setEditName(doc.fileName);
+                            setEditCategory(doc.category ?? 'General');
+                            setEditWorkspaceId(doc.workspaceId ?? 'personal');
+                          }}
+                        >
+                          Organize
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-red-600"
+                          onClick={() => setDeletingDoc(doc)}
+                        >
+                          Delete
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* Rename Dialog */}
-      <Dialog open={Boolean(renamingDoc)} onOpenChange={(o) => !o && setRenamingDoc(null)}>
+      {/* Edit / Organize Document Dialog */}
+      <Dialog open={Boolean(editingDoc)} onOpenChange={(o) => !o && setEditingDoc(null)}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Rename Document</DialogTitle>
+            <DialogTitle>Edit Document Details</DialogTitle>
             <DialogDescription>
-              Update the display name for this file in your document library.
+              Rename this document or move it to another workspace and knowledge category.
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleConfirmRename} className="space-y-4">
-            <Input
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              maxLength={200}
-              required
-              autoFocus
-            />
+          <form onSubmit={handleConfirmEdit} className="space-y-4">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-700">Document Name</label>
+              <Input
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                maxLength={200}
+                required
+                autoFocus
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-700">Category</label>
+              <select
+                value={editCategory}
+                onChange={(e) => setEditCategory(e.target.value as DocumentCategory)}
+                className="w-full h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900"
+              >
+                {DOCUMENT_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-700">Workspace</label>
+              <select
+                value={editWorkspaceId}
+                onChange={(e) => setEditWorkspaceId(e.target.value)}
+                className="w-full h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900"
+              >
+                <option value="personal">Personal Library (Private)</option>
+                {writableWorkspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name} ({ws.category})
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setRenamingDoc(null)}>
+              <Button type="button" variant="outline" onClick={() => setEditingDoc(null)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="primary" disabled={renameSaving}>
-                {renameSaving ? 'Saving...' : 'Save Name'}
+              <Button type="submit" variant="primary" disabled={editSaving}>
+                {editSaving ? 'Saving...' : 'Save Changes'}
               </Button>
             </DialogFooter>
           </form>

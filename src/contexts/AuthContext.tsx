@@ -78,6 +78,10 @@ export function formatAuthError(error: unknown): string {
       return 'Password must be at least 6 characters long.';
     case 'auth/too-many-requests':
       return 'Too many attempts. Please wait a few minutes and try again.';
+    case 'auth/unauthorized-domain': {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return `Domain "${host}" is not authorized for Firebase sign-in yet. Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+    }
     case 'auth/requires-recent-login':
       return 'For security, please sign out and sign back in before changing your password or deleting your account.';
     default:
